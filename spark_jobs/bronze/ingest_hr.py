@@ -1,25 +1,97 @@
-"""Bronze ingestion skeleton for HR domain (`employees` CSV and `timesheets` Parquet).
-
-TODO (Student Deliverable):
-1. Read daily Hive-partitioned files for `batch_date`:
-   - `<landing_root>/employees/date=<batch_date>/part-000.csv`
-   - `<landing_root>/timesheets/date=<batch_date>/part-000.parquet`
-2. Preserve raw values with zero lossy transformations.
-3. Append `_batch_date`, `_ingested_at`, `_source_file`.
-4. Write idempotently partitioned by `_batch_date` (replace only `batch_date`
-   via `replaceWhere` or Delta `delete` + `append`) to `bronze/employees` and
-   `bronze/timesheets`.
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.2, 4.2.A) and `docs/SANITY_CHECKS.md`.
-"""
+"""Bronze ingestion for HR domain (`employees` CSV and `timesheets` Parquet)."""
 
 from __future__ import annotations
 
 import argparse
 
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import StringType, StructField, StructType
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import (
+    get_lakehouse_root,
+    get_landing_root,
+    get_spark_session,
+    join_path,
+)
+
+EMPLOYEES_RAW_SCHEMA = StructType(
+    [
+        StructField("emp_id", StringType(), nullable=True),
+        StructField("full_name", StringType(), nullable=True),
+        StructField("department", StringType(), nullable=True),
+        StructField("role", StringType(), nullable=True),
+        StructField("seniority_level", StringType(), nullable=True),
+        StructField("hourly_rate_eur", StringType(), nullable=True),
+        StructField("hire_date", StringType(), nullable=True),
+        StructField("last_promotion_date", StringType(), nullable=True),
+        StructField("work_mode", StringType(), nullable=True),
+        StructField("distance_km", StringType(), nullable=True),
+        StructField("manager_id", StringType(), nullable=True),
+        StructField("is_active", StringType(), nullable=True),
+        StructField("termination_date", StringType(), nullable=True),
+        StructField("churn_type", StringType(), nullable=True),
+        StructField("snapshot_date", StringType(), nullable=True),
+    ]
+)
+
+
+def _with_bronze_metadata(df: DataFrame, batch_date: str) -> DataFrame:
+    return (
+        df.withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+        .withColumn("_ingested_at", F.current_timestamp())
+        .withColumn("_source_file", F.input_file_name())
+    )
+
+
+def _write_daily_partition(df: DataFrame, target_path: str, batch_date: str) -> None:
+    (
+        df.write.format("delta")
+        .mode("overwrite")
+        .partitionBy("_batch_date")
+        .option("replaceWhere", f"_batch_date = '{batch_date}'")
+        .save(target_path)
+    )
+
+
+def ingest_employees(
+    spark: SparkSession,
+    batch_date: str,
+    landing_root: str | None = None,
+    lakehouse_root: str | None = None,
+) -> DataFrame:
+    """Ingest daily `employees` CSV snapshot into `bronze/employees`."""
+    resolved_landing = get_landing_root(landing_root)
+    resolved_lakehouse = get_lakehouse_root(lakehouse_root)
+
+    source_path = join_path(resolved_landing, "employees", f"date={batch_date}", "part-000.csv")
+    target_path = join_path(resolved_lakehouse, "bronze", "employees")
+
+    raw_df = spark.read.option("header", "true").schema(EMPLOYEES_RAW_SCHEMA).csv(source_path)
+    bronze_df = _with_bronze_metadata(raw_df, batch_date)
+    _write_daily_partition(bronze_df, target_path, batch_date)
+    return bronze_df
+
+
+def ingest_timesheets(
+    spark: SparkSession,
+    batch_date: str,
+    landing_root: str | None = None,
+    lakehouse_root: str | None = None,
+) -> DataFrame:
+    """Ingest daily `timesheets` Parquet batch into `bronze/timesheets`."""
+    resolved_landing = get_landing_root(landing_root)
+    resolved_lakehouse = get_lakehouse_root(lakehouse_root)
+
+    source_path = join_path(
+        resolved_landing, "timesheets", f"date={batch_date}", "part-000.parquet"
+    )
+    target_path = join_path(resolved_lakehouse, "bronze", "timesheets")
+
+    raw_df = spark.read.parquet(source_path)
+    bronze_df = _with_bronze_metadata(raw_df, batch_date)
+    _write_daily_partition(bronze_df, target_path, batch_date)
+    return bronze_df
 
 
 def run(
@@ -27,9 +99,11 @@ def run(
     batch_date: str,
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
-) -> None:
-    """TODO: Implement Bronze ingestion for `employees` and `timesheets`."""
-    raise NotImplementedError("TODO: Implement Bronze HR ingestion for employees and timesheets.")
+) -> tuple[DataFrame, DataFrame]:
+    """Ingest daily HR datasets (`employees`, `timesheets`) into Bronze Delta."""
+    employees_df = ingest_employees(spark, batch_date, landing_root, lakehouse_root)
+    timesheets_df = ingest_timesheets(spark, batch_date, landing_root, lakehouse_root)
+    return employees_df, timesheets_df
 
 
 def parse_args() -> argparse.Namespace:
@@ -44,6 +118,12 @@ if __name__ == "__main__":
     args = parse_args()
     spark = get_spark_session("bronze-ingest-hr")
     try:
-        run(spark, args.batch_date, args.landing_root, args.lakehouse_root)
+        employees_df, timesheets_df = run(
+            spark, args.batch_date, args.landing_root, args.lakehouse_root
+        )
+        print(
+            f"Ingested {employees_df.count()} employees and {timesheets_df.count()} "
+            f"timesheets for batch_date={args.batch_date}"
+        )
     finally:
         spark.stop()

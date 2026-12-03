@@ -1,18 +1,20 @@
-"""Student Data Quality check skeletons.
-
-TODO: Implement the full Bronze, Silver, and Gold DQ rule suite defined in
-`docs/STUDENT_ASSIGNMENT.md` (Section 4.3) and `docs/SANITY_CHECKS.md`.
-Each function should return a `DQCheckResult` from `dq.framework`.
-"""
+"""Reusable Bronze, Silver, and Gold Data Quality checks."""
 
 from __future__ import annotations
 
-from datetime import date
-from typing import Sequence
+from collections.abc import Sequence
+from datetime import date, datetime, timezone
 
-from pyspark.sql import DataFrame
+from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
 
-from dq.framework import DQCheckResult
+from dq.framework import DQCheckResult, _parse_batch_date
+
+
+def _status_from_failures(failed_count: int, severity: str) -> str:
+    if failed_count == 0:
+        return "PASS"
+    return "WARN" if severity.upper() == "WARN" else "FAIL"
 
 
 def check_unique_key(
@@ -25,8 +27,24 @@ def check_unique_key(
     table_name: str,
     severity: str = "ERROR",
 ) -> DQCheckResult:
-    """TODO: Verify uniqueness of primary/composite keys (e.g. `(emp_id, valid_from)`)."""
-    raise NotImplementedError("TODO: Implement check_unique_key in dq/checks.py")
+    """Verify uniqueness of primary/composite keys."""
+    parsed_date = _parse_batch_date(batch_date)
+    total_count = df.count()
+    dup_groups = df.groupBy(*key_columns).count().filter(F.col("count") > 1).count()
+    cols_label = "_".join(key_columns)
+
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=parsed_date,
+        layer=layer,
+        table_name=table_name,
+        check_name=f"unique_key_{cols_label}",
+        severity=severity.upper(),
+        status=_status_from_failures(dup_groups, severity),
+        failed_count=dup_groups,
+        total_count=total_count,
+        checked_at=datetime.now(timezone.utc),
+    )
 
 
 def check_non_empty_partition(
@@ -39,8 +57,28 @@ def check_non_empty_partition(
     allow_weekends_empty: bool = False,
     severity: str = "ERROR",
 ) -> DQCheckResult:
-    """TODO: Verify mandatory partitions contain >0 rows (accounting for weekend fx_rates)."""
-    raise NotImplementedError("TODO: Implement check_non_empty_partition in dq/checks.py")
+    """Verify mandatory partitions contain >0 rows (accounting for weekend fx_rates)."""
+    parsed_date = _parse_batch_date(batch_date)
+    row_count = df.count()
+    is_weekend = parsed_date.weekday() >= 5
+
+    if row_count == 0 and not (allow_weekends_empty and is_weekend):
+        failed_count = 1
+    else:
+        failed_count = 0
+
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=parsed_date,
+        layer=layer,
+        table_name=table_name,
+        check_name="non_empty_partition",
+        severity=severity.upper(),
+        status=_status_from_failures(failed_count, severity),
+        failed_count=failed_count,
+        total_count=row_count,
+        checked_at=datetime.now(timezone.utc),
+    )
 
 
 def check_scd2_no_overlaps(
@@ -52,8 +90,30 @@ def check_scd2_no_overlaps(
     table_name: str = "silver_employees_scd2",
     severity: str = "ERROR",
 ) -> DQCheckResult:
-    """TODO: Verify no overlapping [valid_from, valid_to] intervals per emp_id."""
-    raise NotImplementedError("TODO: Implement check_scd2_no_overlaps in dq/checks.py")
+    """Verify no overlapping [valid_from, valid_to] intervals per emp_id."""
+    parsed_date = _parse_batch_date(batch_date)
+    total_count = df.count()
+    win = Window.partitionBy("emp_id").orderBy(F.col("valid_from").asc())
+    overlap_count = (
+        df.withColumn("_prev_valid_to", F.lag("valid_to").over(win))
+        .filter(
+            F.col("_prev_valid_to").isNotNull() & (F.col("valid_from") <= F.col("_prev_valid_to"))
+        )
+        .count()
+    )
+
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=parsed_date,
+        layer=layer,
+        table_name=table_name,
+        check_name="scd2_no_overlapping_intervals",
+        severity=severity.upper(),
+        status=_status_from_failures(overlap_count, severity),
+        failed_count=overlap_count,
+        total_count=total_count,
+        checked_at=datetime.now(timezone.utc),
+    )
 
 
 def check_zero_null_eur(
@@ -66,8 +126,23 @@ def check_zero_null_eur(
     table_name: str,
     severity: str = "ERROR",
 ) -> DQCheckResult:
-    """TODO: Verify zero NULL EUR amounts after FX conversion (invoices & expenses)."""
-    raise NotImplementedError("TODO: Implement check_zero_null_eur in dq/checks.py")
+    """Verify zero NULL EUR amounts after FX conversion."""
+    parsed_date = _parse_batch_date(batch_date)
+    total_count = df.count()
+    null_count = df.filter(F.col(eur_column).isNull()).count()
+
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=parsed_date,
+        layer=layer,
+        table_name=table_name,
+        check_name=f"zero_null_{eur_column}",
+        severity=severity.upper(),
+        status=_status_from_failures(null_count, severity),
+        failed_count=null_count,
+        total_count=total_count,
+        checked_at=datetime.now(timezone.utc),
+    )
 
 
 def check_quarantine_ratio(
@@ -81,5 +156,21 @@ def check_quarantine_ratio(
     table_name: str,
     severity: str = "WARN",
 ) -> DQCheckResult:
-    """TODO: Emit WARN when quarantined_count / (valid_count + quarantined_count) > max_ratio."""
-    raise NotImplementedError("TODO: Implement check_quarantine_ratio in dq/checks.py")
+    """Emit WARN when quarantined_count / (valid_count + quarantined_count) > max_ratio."""
+    parsed_date = _parse_batch_date(batch_date)
+    total_count = valid_count + quarantined_count
+    ratio = (quarantined_count / total_count) if total_count > 0 else 0.0
+    exceeded = 1 if ratio > max_ratio else 0
+
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=parsed_date,
+        layer=layer,
+        table_name=table_name,
+        check_name=f"quarantine_ratio_le_{int(max_ratio * 100)}pct",
+        severity=severity.upper(),
+        status=_status_from_failures(exceeded, severity),
+        failed_count=quarantined_count,
+        total_count=total_count,
+        checked_at=datetime.now(timezone.utc),
+    )
